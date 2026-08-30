@@ -170,6 +170,11 @@ def _parse_csv_rows(text: str) -> list[dict[str, str]]:
     header_index = next((i for i, line in enumerate(lines) if line.startswith("#HostName,")), None)
     if header_index is None:
         return []
+
+    # Remove the leading '#' from the header line to map 'HostName' natively
+    if lines[header_index].startswith("#"):
+        lines[header_index] = lines[header_index][1:]
+
     reader = csv.DictReader(lines[header_index:])
     return list(reader)
 
@@ -178,11 +183,20 @@ def _find_row_in_api() -> dict[str, str] | None:
     for _ in range(5):
         try:
             text = _request(VPN_GATE_API, timeout=30).decode("utf-8", errors="replace")
-            wanted = VPN_GATE_HOST.lower().rstrip(".")
-            for row in _parse_csv_rows(text):
-                host = (row.get("HostName") or "").strip().lower().rstrip(".")
-                if host == wanted and (row.get("OpenVPN_ConfigData_Base64") or "").strip():
-                    return row
+            rows = _parse_csv_rows(text)
+            valid_rows = [r for r in rows if (r.get("OpenVPN_ConfigData_Base64") or "").strip()]
+            if not valid_rows:
+                continue
+
+            valid_rows.sort(key=lambda x: int(x.get("Score") or 0), reverse=True)
+
+            # Prefer VN servers
+            vn_rows = [r for r in valid_rows if (r.get("CountryShort") or "").upper() == "VN"]
+            if vn_rows:
+                return vn_rows[0]
+
+            # Fallback to the highest score server
+            return valid_rows[0]
         except Exception:
             pass
         time.sleep(2)
@@ -280,16 +294,18 @@ def _download_profile_from_link(link: str) -> str:
     return content
 
 
-def _write_vpngate_profile(runtime_dir: Path) -> Path:
+def _write_vpngate_profile(runtime_dir: Path) -> tuple[Path, str, str]:
     row = _find_row_in_api()
     config: str | None = None
+    host: str = VPN_GATE_HOST
+    port: str = str(VPN_GATE_TCP_PORT)
 
     if row:
         live_ip = (row.get("IP") or "unknown").strip()
-        if live_ip != VPN_GATE_EXPECTED_IP:
-            print(f"VPN Gate server IP changed: screenshot={VPN_GATE_EXPECTED_IP}, live={live_ip}.", flush=True)
+        print(f"Found VPN Gate server: {row.get('HostName')} ({live_ip}) in {row.get('CountryShort')}", flush=True)
         try:
             config = base64.b64decode(row["OpenVPN_ConfigData_Base64"]).decode("utf-8")
+            host = live_ip
         except Exception:
             config = None
 
@@ -307,16 +323,24 @@ def _write_vpngate_profile(runtime_dir: Path) -> Path:
         config = _download_profile_from_link(download_link)
 
     lines = []
+    # If config was pulled dynamically from CSV API, it might have a UDP or TCP remote port.
+    # Let's extract its primary remote port if we can.
+    remote_line = ""
     for line in config.splitlines():
         stripped = line.strip()
+        if stripped.startswith("remote ") and not remote_line:
+            parts = stripped.split()
+            if len(parts) >= 3:
+                host = parts[1]
+                port = parts[2]
+            remote_line = stripped
         if stripped.startswith("remote ") or stripped.startswith("redirect-gateway"):
             continue
         if stripped.startswith("route ") and "0.0.0.0" in stripped:
             continue
         lines.append(line)
     lines.extend([
-        f"remote {VPN_GATE_HOST} {VPN_GATE_TCP_PORT}",
-        "proto tcp-client",
+        f"remote {host} {port}",
         "route-nopull",
         "pull-filter ignore \"redirect-gateway\"",
         "pull-filter ignore \"block-outside-dns\"",
@@ -325,7 +349,7 @@ def _write_vpngate_profile(runtime_dir: Path) -> Path:
     ])
     profile = runtime_dir / "capcut-vpngate.ovpn"
     profile.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return profile
+    return profile, host, port
 
 
 def _write_split_config(capcut_exe: Path) -> Path:
@@ -333,7 +357,7 @@ def _write_split_config(capcut_exe: Path) -> Path:
     root = appdata / "VpnClient"
     root.mkdir(parents=True, exist_ok=True)
     config_path = root / "config.json"
-    config = {"ovpnFiles": [], "activeOvpnId": None, "tunneledApps": [{"id": "capcut-auto", "displayName": "CapCut", "exePath": str(capcut_exe)}]}
+    config = {"ovpnFiles": [], "activeOvpnId": None, "tunneledApps": [str(capcut_exe)]}
     config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     return config_path
 
@@ -358,7 +382,7 @@ def start_split_vpn(capcut_exe: Path) -> SplitVpnSession:
     runtime_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "CapCutBypassedLauncher" / "vpn"
     runtime_dir.mkdir(parents=True, exist_ok=True)
     config_file = _write_split_config(capcut_exe)
-    profile = _write_vpngate_profile(runtime_dir)
+    profile, host, port = _write_vpngate_profile(runtime_dir)
     auth_file = runtime_dir / "auth.txt"
     auth_file.write_text(f"{VPN_GATE_USERNAME}\n{VPN_GATE_PASSWORD}\n", encoding="utf-8")
     try:
@@ -406,10 +430,10 @@ def start_split_vpn(capcut_exe: Path) -> SplitVpnSession:
             )
         session.connected = True
         try:
-            live_ip = socket.gethostbyname(VPN_GATE_HOST)
+            live_ip = socket.gethostbyname(host)
         except OSError:
-            live_ip = "unknown"
-        print(f"VPN: {VPN_GATE_HOST}:{VPN_GATE_TCP_PORT} (live DNS {live_ip})", flush=True)
+            live_ip = host
+        print(f"VPN: {host}:{port} (live IP {live_ip})", flush=True)
         print("Split tunnel: CapCut.exe only; Windows default routing is left unchanged.", flush=True)
         return session
     except Exception:
